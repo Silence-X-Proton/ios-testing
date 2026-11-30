@@ -19,6 +19,10 @@ on:
         description: 'Downscale longest edge (0 = full res)'
         required: false
         default: '900'
+      island:
+        description: 'Draw Dynamic Island overlay (1 = simulator frame has none)'
+        required: false
+        default: '0'
 
 permissions:
   contents: read
@@ -40,6 +44,7 @@ jobs:
       RUNTIME: ${{ github.event.inputs.runtime || 'com.apple.CoreSimulator.SimRuntime.iOS-26-5' }}
       SOURCE_REPO: ${{ github.event.inputs.source_repo || 'Silence-X-Proton/ios-cloudohone' }}
       MAX_EDGE: ${{ github.event.inputs.max_edge || '900' }}
+      ISLAND: ${{ github.event.inputs.island || '0' }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       GH_SHA: ${{ github.sha }}
@@ -74,6 +79,13 @@ jobs:
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           idb_companion --version
           idb --help > /dev/null && echo "idb CLI OK"
+          # python that owns the idb gRPC client (bridge.py runs inside it)
+          IDB_PYTHON="$(pipx environment 2>/dev/null | sed -n 's/^VIRTUAL_ENV=//p')"
+          IDB_PYTHON="${IDB_PYTHON/#\~/$HOME}/bin/python"
+          if [ ! -x "$IDB_PYTHON" ]; then IDB_PYTHON="$(python3 -c 'import idb,sys;print(sys.executable)')"; fi
+          "$IDB_PYTHON" -c "import idb.grpc.client, idb.common.types; print('idb gRPC client OK')" || { echo "::error::idb python client missing"; exit 1; }
+          echo "IDB_PYTHON=$IDB_PYTHON" >> "$GITHUB_ENV"
+          idb video-stream --help 2>&1 | head -12 || true
           curl -fsSL -o "$WORK/cf.tgz" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz
           tar xzf "$WORK/cf.tgz" -C "$WORK"
           "$WORK/cloudflared" --version
@@ -115,7 +127,8 @@ jobs:
           idb connect localhost 10882 || true
           echo "--- companions ---"; idb list-targets 2>/dev/null | head -4 || true
           cd "$WORK/src/server"
-          ACCESS_KEY="$ACCESS_KEY" SIM_UDID="$SIM_UDID" PORT="$PORT" MAX_EDGE="$MAX_EDGE" FPS_TARGET=6 WORK_DIR="$WORK" \
+          ACCESS_KEY="$ACCESS_KEY" SIM_UDID="$SIM_UDID" PORT="$PORT" MAX_EDGE="$MAX_EDGE" FPS_TARGET=4 WORK_DIR="$WORK" \
+            IDB_PYTHON="$IDB_PYTHON" IDB_PORT=10882 VIDEO_QUALITY=0.8 VIDEO_SCALE=0.75 VIDEO_FPS=30 ISLAND_OVERLAY="${ISLAND}" \
             nohup node server.mjs > "$WORK/server.log" 2>&1 &
           echo $! > "$WORK/server.pid"
           for i in $(seq 1 30); do
@@ -123,7 +136,7 @@ jobs:
             sleep 1
           done
           cat "$WORK/status.json"; echo
-          tail -5 "$WORK/server.log"
+          tail -8 "$WORK/server.log"
 
       - name: 4/8 Cloudflare quick tunnel
         run: |
@@ -139,7 +152,7 @@ jobs:
           echo "CF_URL=$URL" >> "$GITHUB_ENV"
           echo "tunnel: $URL"
 
-      - name: 5/8 Self-test (WS stream + touch input)
+      - name: 5/8 Self-test (H.264 stream + touch input + MJPEG fallback)
         run: |
           set -Eeuo pipefail
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
@@ -147,15 +160,30 @@ jobs:
           echo "--- idb diag (timings) ---"
           time idb ui describe --udid "$SIM_UDID" 2>&1 | head -3 || true
           time idb ui tap 200 600 --udid "$SIM_UDID" || echo "::warning::direct idb tap failed"
-          time xcrun simctl io "$SIM_UDID" screenshot --type=png "$WORK/diag.png" || true
-          ls -la "$WORK/diag.png" 2>/dev/null || true
           CODE=0
           node selftest.mjs "127.0.0.1:$PORT" "$ACCESS_KEY" || CODE=$?
-          echo "--- server.log ---"; tail -15 "$WORK/server.log"
+          echo "--- server.log ---"; tail -25 "$WORK/server.log"
+          echo "--- companion.log tail ---"; tail -5 "$WORK/companion.log" || true
           echo "--- /api/status ---"; curl -s "http://127.0.0.1:$PORT/api/status"; echo
-          xcrun simctl io "$SIM_UDID" screenshot --type=jpeg "$WORK/after-selftest.jpg"
+          curl -s --max-time 40 -o "$WORK/proof.jpg" "http://127.0.0.1:$PORT/api/shot.jpg?key=$ACCESS_KEY" || true
+          ls -la "$WORK/proof.jpg" 2>/dev/null && sips -g pixelWidth -g pixelHeight "$WORK/proof.jpg" || true
+          xcrun simctl io "$SIM_UDID" screenshot --type=jpeg "$WORK/after-selftest.jpg" || true
           if [ "$CODE" != "0" ]; then echo "::error::self-test fail (code $CODE)"; exit 1; fi
           echo "::notice::SELF-TEST PASS — stream + input OK"
+
+      - name: 5b/8 Upload proof (frames + logs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-proof-${{ github.run_number }}
+          path: |
+            /tmp/ioscloud/proof.jpg
+            /tmp/ioscloud/after-selftest.jpg
+            /tmp/ioscloud/first-boot.jpg
+            /tmp/ioscloud/server.log
+            /tmp/ioscloud/companion.log
+          retention-days: 2
+          if-no-files-found: warn
 
       - name: 6/8 Publish live URL + access key
         run: |
@@ -201,7 +229,7 @@ jobs:
             if ! curl -s -o /dev/null --max-time 5 "http://127.0.0.1:$PORT/api/status"; then
               echo "::warning::min $i: server down - restarting"
               export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-              (cd "$WORK/src/server" && ACCESS_KEY="$ACCESS_KEY" SIM_UDID="$SIM_UDID" PORT="$PORT" MAX_EDGE="$MAX_EDGE" FPS_TARGET=6 WORK_DIR="$WORK" nohup node server.mjs >> "$WORK/server.log" 2>&1 &)
+              (cd "$WORK/src/server" && ACCESS_KEY="$ACCESS_KEY" SIM_UDID="$SIM_UDID" PORT="$PORT" MAX_EDGE="$MAX_EDGE" FPS_TARGET=4 WORK_DIR="$WORK" IDB_PYTHON="$IDB_PYTHON" IDB_PORT=10882 VIDEO_QUALITY=0.8 VIDEO_SCALE=0.75 VIDEO_FPS=30 ISLAND_OVERLAY="${ISLAND}" nohup node server.mjs >> "$WORK/server.log" 2>&1 &)
               sleep 4
             fi
             if ! pgrep -f "idb_companion" > /dev/null 2>&1; then
