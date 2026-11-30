@@ -164,9 +164,11 @@ jobs:
           #!/bin/bash
           # usage: publish.sh <state:success|pending> <description>
           STATE="$1"; DESC="$2"
-          curl -s -X POST -H "Authorization: token $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$GH_REPO/statuses" \
-            -d "{\"state\":\"$STATE\",\"context\":\"ios-live\",\"description\":\"$DESC\",\"target_url\":\"$LIVE_URL\"}" > /dev/null
+          RESP=$(curl -s -X POST -H "Authorization: token $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GH_REPO/statuses/$GH_SHA" \
+            -d "{\"state\":\"$STATE\",\"context\":\"ios-live\",\"description\":\"$DESC\",\"target_url\":\"$LIVE_URL\"}")
+          echo "publish($STATE) -> ${RESP:0:140}"
+          grep -q '"state"' <<< "$RESP" || echo "::warning::publish may have failed: ${RESP:0:100}"
           PUB
           chmod +x "$WORK/publish.sh"
           LIVE_URL="${CF_URL}/?run=${GITHUB_RUN_ID}#key=${ACCESS_KEY}"
