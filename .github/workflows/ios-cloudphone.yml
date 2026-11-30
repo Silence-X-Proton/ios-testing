@@ -1,0 +1,207 @@
+name: iOS Cloud Phone (iPhone 17 Pro · iOS 26)
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: 'Simulator device type'
+        required: false
+        default: 'iPhone 17 Pro'
+      runtime:
+        description: 'iOS runtime identifier'
+        required: false
+        default: 'com.apple.CoreSimulator.SimRuntime.iOS-26-5'
+      source_repo:
+        description: 'Repo that holds server/ + selftest.mjs'
+        required: false
+        default: 'Silence-X-Proton/ios-cloudohone'
+      max_edge:
+        description: 'Downscale longest edge (0 = full res)'
+        required: false
+        default: '900'
+
+permissions:
+  contents: read
+  statuses: write
+
+concurrency:
+  group: ios-cloudphone
+  cancel-in-progress: false
+
+jobs:
+  ios:
+    name: iPhone 17 Pro · iOS 26.5
+    runs-on: macos-26
+    timeout-minutes: 350
+    env:
+      WORK: /tmp/ioscloud
+      PORT: '8787'
+      DEVICE: ${{ github.event.inputs.device || 'iPhone 17 Pro' }}
+      RUNTIME: ${{ github.event.inputs.runtime || 'com.apple.CoreSimulator.SimRuntime.iOS-26-5' }}
+      SOURCE_REPO: ${{ github.event.inputs.source_repo || 'Silence-X-Proton/ios-cloudohone' }}
+      MAX_EDGE: ${{ github.event.inputs.max_edge || '900' }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      GH_SHA: ${{ github.sha }}
+    steps:
+      - name: 0/8 Preflight (macOS + Xcode + simulator runtimes)
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$WORK"
+          sw_vers
+          echo "arch=$(uname -m) cpu=$(sysctl -n machdep.cpu.brand_string) mem=$(( $(sysctl -n hw.memsize)/1073741824 ))GB hv=$(sysctl -n kern.hv_support)"
+          xcodebuild -version
+          xcrun simctl list runtimes | grep -i ios || true
+          df -h / | tail -1
+          echo "node $(node --version)  python $(python3 --version)"
+
+      - name: 1/8 Tools (idb for touch/keyboard input, cloudflared tunnel)
+        run: |
+          set -Eeuo pipefail
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          T0=$(date +%s)
+          brew tap facebook/fb
+          brew install idb-companion
+          echo "idb-companion install: $(( $(date +%s) - T0 ))s"
+          T0=$(date +%s)
+          pipx install fb-idb
+          echo "fb-idb install: $(( $(date +%s) - T0 ))s"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+          idb_companion --version
+          idb --version
+          curl -sL -o "$WORK/cf.tgz" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz
+          tar xzf "$WORK/cf.tgz" -C "$WORK"
+          "$WORK/cloudflared" --version
+
+      - name: 2/8 Create + boot iPhone 17 Pro (iOS 26.5 simulator)
+        run: |
+          set -Eeuo pipefail
+          xcrun simctl shutdown all 2>/dev/null || true
+          DT_ID=$(xcrun simctl list devicetypes -j | python3 -c "
+          import json,sys
+          want='$DEVICE'.lower().replace(' ','-')
+          for t in json.load(sys.stdin)['devicetypes']:
+              if t['identifier'].lower().endswith(want) and t.get('isAvailable'): print(t['identifier']); break")
+          if [ -z "$DT_ID" ]; then DT_ID="com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"; fi
+          echo "device type: $DT_ID  runtime: $RUNTIME"
+          UDID=$(xcrun simctl create "cloudphone" "$DT_ID" "$RUNTIME")
+          echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
+          T0=$(date +%s)
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          echo "boot: $(( $(date +%s) - T0 ))s"
+          xcrun simctl bootstatus "$UDID" 2>/dev/null | tail -2 || true
+          xcrun simctl list devices booted
+          xcrun simctl status_bar "$UDID" override --time "9:41" --batteryState charged --batteryLevel 100 --wifiBars 3 --cellularBars 4 || true
+          xcrun simctl io "$UDID" screenshot --type=jpeg "$WORK/first-boot.jpg"
+          ls -la "$WORK/first-boot.jpg"
+
+      - name: 3/8 Start iOS Cloud Phone server
+        run: |
+          set -Eeuo pipefail
+          git clone --depth 1 "https://github.com/${SOURCE_REPO}.git" "$WORK/src"
+          ACCESS_KEY=$(openssl rand -base64 24 | tr '+/' '-_' | tr -d '=' | cut -c1-28)
+          echo "ACCESS_KEY=$ACCESS_KEY" >> "$GITHUB_ENV"
+          cd "$WORK/src/server"
+          ACCESS_KEY="$ACCESS_KEY" SIM_UDID="$SIM_UDID" PORT="$PORT" MAX_EDGE="$MAX_EDGE" FPS_TARGET=6 WORK_DIR="$WORK" \
+            nohup node server.mjs > "$WORK/server.log" 2>&1 &
+          echo $! > "$WORK/server.pid"
+          for i in $(seq 1 30); do
+            if curl -s --max-time 2 "http://127.0.0.1:$PORT/api/status" > "$WORK/status.json"; then break; fi
+            sleep 1
+          done
+          cat "$WORK/status.json"; echo
+          tail -5 "$WORK/server.log"
+
+      - name: 4/8 Cloudflare quick tunnel
+        run: |
+          set -Eeuo pipefail
+          nohup "$WORK/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:$PORT" > "$WORK/cf.log" 2>&1 &
+          echo $! > "$WORK/cf.pid"
+          for i in $(seq 1 40); do
+            URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$WORK/cf.log" | head -1 || true)
+            if [ -n "$URL" ]; then break; fi
+            sleep 1
+          done
+          if [ -z "${URL:-}" ]; then echo "::error::cloudflared tunnel URL nahi mila"; tail -20 "$WORK/cf.log"; exit 1; fi
+          echo "CF_URL=$URL" >> "$GITHUB_ENV"
+          echo "tunnel: $URL"
+
+      - name: 5/8 Self-test (WS stream + touch input)
+        run: |
+          set -Eeuo pipefail
+          cd "$WORK/src"
+          CODE=0
+          node selftest.mjs "127.0.0.1:$PORT" "$ACCESS_KEY" || CODE=$?
+          echo "--- server.log ---"; tail -15 "$WORK/server.log"
+          echo "--- /api/status ---"; curl -s "http://127.0.0.1:$PORT/api/status"; echo
+          echo "--- idb direct tap (points) ---"
+          export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+          idb ui tap 200 600 --udid "$SIM_UDID" && echo "idb tap OK"
+          xcrun simctl io "$SIM_UDID" screenshot --type=jpeg "$WORK/after-selftest.jpg"
+          if [ "$CODE" != "0" ]; then echo "::error::self-test fail (code $CODE)"; exit 1; fi
+          echo "::notice::SELF-TEST PASS — stream + input OK"
+
+      - name: 6/8 Publish live URL + access key
+        run: |
+          set -Eeuo pipefail
+          cat > "$WORK/publish.sh" <<'PUB'
+          #!/bin/bash
+          # usage: publish.sh <state:success|pending> <description>
+          STATE="$1"; DESC="$2"
+          curl -s -X POST -H "Authorization: token $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GH_REPO/statuses" \
+            -d "{\"state\":\"$STATE\",\"context\":\"ios-live\",\"description\":\"$DESC\",\"target_url\":\"$LIVE_URL\"}" > /dev/null
+          PUB
+          chmod +x "$WORK/publish.sh"
+          LIVE_URL="${CF_URL}/?run=${GITHUB_RUN_ID}#key=${ACCESS_KEY}"
+          export LIVE_URL
+          "$WORK/publish.sh" success "iPhone 17 Pro iOS 26.5 live · key in URL"
+          {
+            echo "### iPhone 17 Pro · iOS 26.5 is live"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Open | ${LIVE_URL} |"
+            echo "| Access key | \`${ACCESS_KEY}\` |"
+            echo "| Run | ${GITHUB_RUN_ID} |"
+            echo ""
+            echo "Runs for ~5.5h on the GitHub macOS runner (auto-heal on). Re-deploy for a fresh phone."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$LIVE_URL" > "$WORK/live_url.txt"
+
+      - name: 7/8 Keep Alive (auto-heal, ~5.5h)
+        run: |
+          set -u
+          export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+          LIVE_URL="$(cat "$WORK/live_url.txt")"
+          for i in $(seq 1 330); do
+            if ! xcrun simctl list devices | grep -q "Booted"; then
+              echo "::warning::min $i: simulator down - rebooting"
+              xcrun simctl boot "$SIM_UDID" 2>/dev/null || true
+              xcrun simctl bootstatus "$SIM_UDID" -b 2>/dev/null || true
+            fi
+            if ! curl -s -o /dev/null --max-time 5 "http://127.0.0.1:$PORT/api/status"; then
+              echo "::warning::min $i: server down - restarting"
+              (cd "$WORK/src/server" && ACCESS_KEY="$ACCESS_KEY" SIM_UDID="$SIM_UDID" PORT="$PORT" MAX_EDGE="$MAX_EDGE" FPS_TARGET=6 WORK_DIR="$WORK" nohup node server.mjs >> "$WORK/server.log" 2>&1 &)
+              sleep 4
+            fi
+            if ! pgrep -f "cloudflared tunnel" > /dev/null 2>&1; then
+              echo "::warning::min $i: cloudflared down - restarting (URL change ho sakta hai)"
+              nohup "$WORK/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:$PORT" >> "$WORK/cf.log" 2>&1 &
+              sleep 12
+              NEWURL="$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$WORK/cf.log" | tail -1 || true)"
+              if [ -n "$NEWURL" ] && [ "$NEWURL" != "${CF_URL:-}" ]; then
+                CF_URL="$NEWURL"
+                LIVE_URL="${CF_URL}/?run=${GITHUB_RUN_ID}#key=${ACCESS_KEY}"
+                export LIVE_URL
+                "$WORK/publish.sh" success "iPhone 17 Pro iOS 26.5 live (new URL) · key in URL"
+                echo "::notice::NEW Cloudflare URL -> $CF_URL"
+              fi
+            fi
+            echo "--- SRVLOG min $i ---"
+            tail -8 "$WORK/server.log" 2>/dev/null || true
+            sleep 60
+          done
+          echo "keep-alive window finished"
