@@ -16,7 +16,7 @@ jobs:
           xcodebuild -version; xcode-select -p
           echo "hv_support=$(sysctl -n kern.hv_support 2>/dev/null)"
           echo "launchctl manager: $(launchctl managername 2>/dev/null)"
-          echo "brew=$(which brew)"; node --version; python3 --version; which pipx ffmpeg cliclick idb_companion 2>/dev/null; true
+          echo "brew=$(which brew)"; node --version; python3 --version; which pipx ffmpeg cliclick idb_companion 2>/dev/null || true
 
       - name: 1. Simulators
         run: |
@@ -83,7 +83,7 @@ jobs:
           T0=$(date +%s%N); idb ui tap 100 300 --udid "$UDID" 2>&1 | tail -1; echo "tap ms=$(( ($(date +%s%N) - T0)/1000000 ))"
           T0=$(date +%s%N); idb ui swipe 200 700 200 200 --duration 0.3 --udid "$UDID" 2>&1 | tail -1; echo "swipe ms=$(( ($(date +%s%N) - T0)/1000000 ))"
           T0=$(date +%s%N); idb ui text "hello" --udid "$UDID" 2>&1 | tail -1; echo "text ms=$(( ($(date +%s%N) - T0)/1000000 ))"
-          T0=$(date +%s%N); idb ui button HOME --udid "$UDID" 2>&1 | tail -1; echo "home ms=$(( ($(date +%s%N) - T0)/1000000 ))"
+          T0=$(date +%s%N); idb ui button HOME --udid "$UDID" 2>&1 | tail -1; echo "home ms=$(( ($(date +%s%N) - T0)/1000000 ))"; idb ui button LOCK --udid "$UDID" 2>&1 | tail -1; idb ui button VOLUME_UP --udid "$UDID" 2>&1 | tail -1; idb ui key 42 --udid "$UDID" 2>&1 | tail -1; echo "keys done"
           xcrun simctl io "$UDID" screenshot --type=jpeg /tmp/after.jpg; ls -la /tmp/after.jpg
 
       - name: 5. cloudflared
