@@ -160,14 +160,24 @@ jobs:
       - name: 4/8 Cloudflare quick tunnel
         run: |
           set -Eeuo pipefail
-          nohup "$WORK/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:$PORT" > "$WORK/cf.log" 2>&1 &
-          echo $! > "$WORK/cf.pid"
-          for i in $(seq 1 40); do
-            URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$WORK/cf.log" | head -1 || true)
-            if [ -n "$URL" ]; then break; fi
-            sleep 1
+          URL=""
+          for attempt in 1 2 3 4 5; do
+            rm -f "$WORK/cf.log"
+            nohup "$WORK/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:$PORT" > "$WORK/cf.log" 2>&1 &
+            echo $! > "$WORK/cf.pid"
+            for i in $(seq 1 40); do
+              U=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$WORK/cf.log" | head -1 || true)
+              if [ -n "$U" ]; then URL="$U"; break; fi
+              # 429 = quick-tunnel rate limit: restart cloudflared immediately and retry
+              if grep -q "provisioning failed with status 429" "$WORK/cf.log" 2>/dev/null; then break; fi
+              sleep 1
+            done
+            [ -n "$URL" ] && break
+            kill "$(cat "$WORK/cf.pid")" 2>/dev/null || true
+            echo "::warning::tunnel attempt $attempt failed (429 rate limit?) — retrying in 20s"
+            sleep 20
           done
-          if [ -z "${URL:-}" ]; then echo "::error::cloudflared tunnel URL nahi mila"; tail -20 "$WORK/cf.log"; exit 1; fi
+          if [ -z "$URL" ]; then echo "::error::cloudflared tunnel URL nahi mila"; tail -20 "$WORK/cf.log"; exit 1; fi
           echo "CF_URL=$URL" >> "$GITHUB_ENV"
           echo "tunnel: $URL"
 
