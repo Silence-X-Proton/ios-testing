@@ -73,7 +73,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           idb_companion --version
-          idb --version
+          idb --help > /dev/null && echo "idb CLI OK"
           curl -fsSL -o "$WORK/cf.tgz" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz
           tar xzf "$WORK/cf.tgz" -C "$WORK"
           "$WORK/cloudflared" --version
