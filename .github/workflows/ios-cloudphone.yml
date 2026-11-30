@@ -1,4 +1,4 @@
-name: iOS Cloud Phone (iPhone 17 Pro · iOS 26)
+name: iOS Cloud Phone (iPhone 17 Pro, iOS 26)
 
 on:
   workflow_dispatch:
@@ -30,7 +30,7 @@ concurrency:
 
 jobs:
   ios:
-    name: iPhone 17 Pro · iOS 26.5
+    name: iPhone 17 Pro (iOS 26.5)
     runs-on: macos-26
     timeout-minutes: 350
     env:
@@ -61,16 +61,20 @@ jobs:
           export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
           T0=$(date +%s)
           brew tap facebook/fb
-          brew install idb-companion
+          if ! brew install idb-companion; then
+            echo "::warning::untrusted tap gate — brew trust retry"
+            brew trust facebook/fb 2>/dev/null || true
+            brew install idb-companion
+          fi
           echo "idb-companion install: $(( $(date +%s) - T0 ))s"
           T0=$(date +%s)
-          pipx install fb-idb
+          pipx install fb-idb || python3 -m pip install --user --break-system-packages fb-idb
           echo "fb-idb install: $(( $(date +%s) - T0 ))s"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
           idb_companion --version
           idb --version
-          curl -sL -o "$WORK/cf.tgz" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz
+          curl -fsSL -o "$WORK/cf.tgz" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz
           tar xzf "$WORK/cf.tgz" -C "$WORK"
           "$WORK/cloudflared" --version
 
