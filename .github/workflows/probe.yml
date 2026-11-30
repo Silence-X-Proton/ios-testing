@@ -1,0 +1,106 @@
+name: iOS Probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - name: 0. System
+        run: |
+          sw_vers; uname -m; sysctl -n machdep.cpu.brand_string
+          echo "mem=$(( $(sysctl -n hw.memsize) / 1073741824 ))GB ncpu=$(sysctl -n hw.ncpu)"
+          df -h / | tail -1
+          xcodebuild -version; xcode-select -p
+          echo "hv_support=$(sysctl -n kern.hv_support 2>/dev/null)"
+          echo "launchctl manager: $(launchctl managername 2>/dev/null)"
+          echo "brew=$(which brew)"; node --version; python3 --version; which pipx ffmpeg cliclick idb_companion 2>/dev/null; true
+
+      - name: 1. Simulators
+        run: |
+          xcrun simctl list runtimes | grep -i ios
+          echo "=== available iPhone devicetypes ==="
+          xcrun simctl list devicetypes -j | python3 -c "
+          import json,sys
+          d=json.load(sys.stdin)
+          for t in d['devicetypes']:
+              if 'iPhone' in t['name'] and t.get('isAvailable'): print(t['name'], t['identifier'])"
+          echo "=== simctl io usage ==="
+          xcrun simctl io 2>&1 | head -40
+
+      - name: 2. Boot + screenshot timings
+        run: |
+          DT="com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"
+          RT="com.apple.CoreSimulator.SimRuntime.iOS-26-5"
+          UDID=$(xcrun simctl create probe "$DT" "$RT")
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+          T0=$(date +%s)
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          echo "boot took $(( $(date +%s) - T0 ))s"
+          xcrun simctl list devices booted
+          xcrun simctl io "$UDID" enumerate 2>&1 | head -30
+          echo "--- png ---"
+          T0=$(date +%s%N); xcrun simctl io "$UDID" screenshot --type=png /tmp/a.png; echo "png ms=$(( ($(date +%s%N) - T0)/1000000 ))"
+          file /tmp/a.png; sips -g pixelWidth -g pixelHeight /tmp/a.png | tail -2
+          echo "--- jpeg ---"
+          T0=$(date +%s%N); xcrun simctl io "$UDID" screenshot --type=jpeg /tmp/a.jpg; echo "jpeg ms=$(( ($(date +%s%N) - T0)/1000000 ))"
+          file /tmp/a.jpg; ls -la /tmp/a.jpg
+          echo "--- sips downscale ---"
+          T0=$(date +%s%N); sips -Z 1000 /tmp/a.jpg --out /tmp/a_s.jpg >/dev/null; echo "sips ms=$(( ($(date +%s%N) - T0)/1000000 ))"; ls -la /tmp/a_s.jpg
+          echo "--- 8x jpeg loop ---"
+          T0=$(date +%s%N); for i in 1 2 3 4 5 6 7 8; do xcrun simctl io "$UDID" screenshot --type=jpeg "/tmp/l$i.jpg"; done; echo "8 shots ms=$(( ($(date +%s%N) - T0)/1000000 ))"
+          echo "--- recordVideo to file (5s) ---"
+          xcrun simctl io "$UDID" recordVideo --codec h264 --force /tmp/o.mov 2>/tmp/rv1.err & PID=$!
+          sleep 5; kill -INT $PID; wait $PID 2>/dev/null; ls -la /tmp/o.mov; file /tmp/o.mov; head -2 /tmp/rv1.err
+          echo "--- recordVideo stdout? (5s) ---"
+          xcrun simctl io "$UDID" recordVideo --codec h264 --force - >/tmp/o2.bin 2>/tmp/rv2.err & PID=$!
+          sleep 5; kill -INT $PID; wait $PID 2>/dev/null; ls -la /tmp/o2.bin; head -c 64 /tmp/o2.bin | xxd | head -3; head -3 /tmp/rv2.err
+
+      - name: 3. GUI session check
+        run: |
+          open -a Simulator --args -CurrentDeviceUDID "$UDID" 2>&1 | head -2
+          sleep 10
+          pgrep -lx Simulator || echo "Simulator.app NOT running"
+          screencapture -x /tmp/scr.png 2>&1 | head -2; ls -la /tmp/scr.png 2>/dev/null && file /tmp/scr.png
+          true
+
+      - name: 4. idb install + input test
+        run: |
+          T0=$(date +%s)
+          brew install idb-companion 2>&1 | tail -2
+          echo "brew idb-companion took $(( $(date +%s) - T0 ))s"
+          T0=$(date +%s)
+          pipx install fb-idb 2>&1 | tail -2
+          echo "pipx fb-idb took $(( $(date +%s) - T0 ))s"
+          export PATH="$HOME/.local/bin:$PATH"
+          which idb idb_companion
+          idb_companion --version 2>&1 | head -1
+          idb list-targets 2>&1 | head -6
+          echo "--- input latency ---"
+          T0=$(date +%s%N); idb ui tap 100 300 --udid "$UDID" 2>&1 | tail -1; echo "tap ms=$(( ($(date +%s%N) - T0)/1000000 ))"
+          T0=$(date +%s%N); idb ui swipe 200 700 200 200 --duration 0.3 --udid "$UDID" 2>&1 | tail -1; echo "swipe ms=$(( ($(date +%s%N) - T0)/1000000 ))"
+          T0=$(date +%s%N); idb ui text "hello" --udid "$UDID" 2>&1 | tail -1; echo "text ms=$(( ($(date +%s%N) - T0)/1000000 ))"
+          T0=$(date +%s%N); idb ui button HOME --udid "$UDID" 2>&1 | tail -1; echo "home ms=$(( ($(date +%s%N) - T0)/1000000 ))"
+          xcrun simctl io "$UDID" screenshot --type=jpeg /tmp/after.jpg; ls -la /tmp/after.jpg
+
+      - name: 5. cloudflared
+        run: |
+          curl -sL -o /tmp/cf.tgz https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz
+          tar xzf /tmp/cf.tgz -C /tmp
+          /tmp/cloudflared --version
+          ls -la /tmp/cloudflared
+
+      - name: Upload shots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shots
+          path: |
+            /tmp/a.png
+            /tmp/a.jpg
+            /tmp/a_s.jpg
+            /tmp/after.jpg
+            /tmp/scr.png
