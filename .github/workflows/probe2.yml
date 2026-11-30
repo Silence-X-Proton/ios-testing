@@ -1,0 +1,31 @@
+name: Runner Pool Probe
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: poolprobe
+  cancel-in-progress: true
+
+jobs:
+  pool:
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        label: [macos-26, macos-15, macos-latest, macos-14]
+    name: pool-${{ matrix.label }}
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 6
+    steps:
+      - name: Pool ground truth
+        run: |
+          echo "=== LABEL: ${{ matrix.label }} ==="
+          sw_vers; uname -m
+          xcode-select -p; xcodebuild -version 2>/dev/null | head -2
+          echo "--- installed Xcodes ---"
+          ls /Applications | grep -i xcode || true
+          echo "--- iOS runtimes ---"
+          xcrun simctl list runtimes 2>/dev/null | grep -E "^iOS" || echo "no iOS runtimes"
+          echo "--- device types (top) ---"
+          xcrun simctl list devicetypes 2>/dev/null | grep -E "iPhone-1[5-7]" | tail -6 || true
